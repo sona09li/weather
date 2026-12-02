@@ -5,15 +5,35 @@ import Favorites from "./components/Favorites.jsx";
 import Forecast from "./components/Forecast.jsx";
 import SearchBar from "./components/SearchBar.jsx";
 import ApiDemo from "./components/ApiDemo.jsx";
+import { apiRequest } from "./api.js";
 
-async function apiRequest(path, options = {}) {
-  const response = await fetch(path, {
-    ...options,
-    headers: { "Content-Type": "application/json", ...options.headers },
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || "Something went wrong. Please try again.");
-  return data;
+const FAVORITES_KEY = "weather-dashboard:favorites";
+const PREFERENCES_KEY = "weather-dashboard:preferences";
+
+function readLocalData(key, fallback, isValid) {
+  let storedValue;
+  try {
+    storedValue = localStorage.getItem(key);
+  } catch {
+    throw new Error("Could not read dashboard data from this browser's local storage.");
+  }
+  if (storedValue === null) return fallback;
+
+  try {
+    const value = JSON.parse(storedValue);
+    if (!isValid(value)) throw new Error("Saved data has an unexpected format.");
+    return value;
+  } catch {
+    throw new Error("Saved dashboard data is invalid. Clear this site's local storage and reload.");
+  }
+}
+
+function saveLocalData(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    throw new Error("Could not save dashboard data in this browser. Check local storage settings.");
+  }
 }
 
 export default function App() {
@@ -25,6 +45,16 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+
+  function applyPreferences(nextPreferences) {
+    saveLocalData(PREFERENCES_KEY, nextPreferences);
+    setPreferences(nextPreferences);
+  }
+
+  function applyFavorites(nextFavorites) {
+    saveLocalData(FAVORITES_KEY, nextFavorites);
+    setFavorites(nextFavorites);
+  }
 
   const loadWeather = useCallback(async (city, unit = preferences.unit) => {
     const cityName = city.trim();
@@ -50,17 +80,27 @@ export default function App() {
   useEffect(() => {
     async function initialize() {
       try {
-        const [preferenceData, favoriteData] = await Promise.all([
-          apiRequest("/api/preferences"),
-          apiRequest("/api/favorites"),
-        ]);
-        setPreferences(preferenceData.preferences);
-        setFavorites(favoriteData.favorites);
-        if (preferenceData.preferences.defaultCity) {
+        const savedPreferences = readLocalData(
+          PREFERENCES_KEY,
+          { unit: "metric", defaultCity: "" },
+          (value) => ["metric", "imperial"].includes(value?.unit) && typeof value.defaultCity === "string",
+        );
+        const savedFavorites = readLocalData(
+          FAVORITES_KEY,
+          [],
+          (value) => Array.isArray(value) && value.every(
+            (favorite) => typeof favorite.id === "string"
+              && typeof favorite.city === "string"
+              && typeof favorite.country === "string",
+          ),
+        );
+        setPreferences(savedPreferences);
+        setFavorites(savedFavorites);
+        if (savedPreferences.defaultCity) {
           setLoading(true);
           try {
-            const city = encodeURIComponent(preferenceData.preferences.defaultCity);
-            const unit = preferenceData.preferences.unit;
+            const city = encodeURIComponent(savedPreferences.defaultCity);
+            const unit = savedPreferences.unit;
             const data = await apiRequest(`/api/weather?city=${city}&unit=${unit}`);
             setWeather(data.current);
             setForecast(data.forecast);
@@ -70,7 +110,7 @@ export default function App() {
           }
         }
       } catch (requestError) {
-        setError(`Could not connect to the weather server: ${requestError.message}`);
+        setError(requestError.message);
       }
     }
     initialize();
@@ -80,11 +120,15 @@ export default function App() {
     if (!weather) return;
     const nextUnit = preferences.unit === "metric" ? "imperial" : "metric";
     try {
-      const result = await apiRequest("/api/preferences", {
+      const updatedPreferences = { ...preferences, unit: nextUnit };
+      await apiRequest("/api/demo/posts/1", {
         method: "PUT",
-        body: JSON.stringify({ ...preferences, unit: nextUnit }),
+        body: JSON.stringify({
+          title: `Weather preferences for ${preferences.defaultCity || "dashboard"}`,
+          body: JSON.stringify(updatedPreferences),
+        }),
       });
-      setPreferences(result.preferences);
+      applyPreferences(updatedPreferences);
       await loadWeather(weather.city, nextUnit);
     } catch (requestError) {
       setError(requestError.message);
@@ -94,14 +138,28 @@ export default function App() {
   async function saveFavorite() {
     if (!weather) return;
     try {
-      const result = await apiRequest("/api/favorites", {
+      const result = await apiRequest("/api/demo/posts", {
         method: "POST",
-        body: JSON.stringify({ city: weather.city, country: weather.country }),
+        body: JSON.stringify({
+          title: `Favorite city: ${weather.city}`,
+          body: `Country: ${weather.country}`,
+        }),
       });
-      setFavorites((current) => current.some((item) => item.id === result.favorite.id)
-        ? current
-        : [...current, result.favorite]);
-      setNotice(result.message || `${weather.city} added to your favorites.`);
+      const alreadySaved = favorites.some(
+        (favorite) => favorite.city.toLowerCase() === weather.city.toLowerCase()
+          && favorite.country.toLowerCase() === weather.country.toLowerCase(),
+      );
+      if (alreadySaved) {
+        setNotice(`${weather.city} is already in your favorites.`);
+      } else {
+        const favorite = {
+          id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${weather.city}`,
+          city: weather.city,
+          country: weather.country,
+        };
+        applyFavorites([...favorites, favorite]);
+        setNotice(`Favorite saved using JSONPlaceholder (demo post ${result.post.id}) and this browser.`);
+      }
     } catch (requestError) {
       setError(requestError.message);
     }
@@ -109,8 +167,7 @@ export default function App() {
 
   async function removeFavorite(id) {
     try {
-      const result = await apiRequest(`/api/favorites/${encodeURIComponent(id)}`, { method: "DELETE" });
-      setFavorites(result.favorites);
+      applyFavorites(favorites.filter((favorite) => favorite.id !== id));
     } catch (requestError) {
       setError(requestError.message);
     }
@@ -118,12 +175,16 @@ export default function App() {
 
   async function setDefaultCity(city) {
     try {
-      const result = await apiRequest("/api/preferences", {
+      const updatedPreferences = { ...preferences, defaultCity: city };
+      await apiRequest("/api/demo/posts/1", {
         method: "PUT",
-        body: JSON.stringify({ ...preferences, defaultCity: city }),
+        body: JSON.stringify({
+          title: `Weather preferences for ${city}`,
+          body: JSON.stringify(updatedPreferences),
+        }),
       });
-      setPreferences(result.preferences);
-      setNotice(`${city} is now your default city.`);
+      applyPreferences(updatedPreferences);
+      setNotice(`${city} is now your default city. Preferences updated with JSONPlaceholder and saved in this browser.`);
     } catch (requestError) {
       setError(requestError.message);
     }

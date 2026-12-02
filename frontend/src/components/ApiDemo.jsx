@@ -1,16 +1,6 @@
 import { useState } from "react";
 import { ArrowDownToLine, Send } from "lucide-react";
-
-async function submitDemoPost(method, title, body) {
-  const response = await fetch(`/api/demo/posts${method === "PUT" ? "/1" : ""}`, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title, body }),
-  });
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error || "The demo request failed.");
-  return result;
-}
+import { apiRequest } from "../api.js";
 
 export default function ApiDemo() {
   const [title, setTitle] = useState("A sunny day");
@@ -24,7 +14,10 @@ export default function ApiDemo() {
     setError("");
     setMessage("");
     try {
-      const result = await submitDemoPost(method, title, body);
+      const result = await apiRequest(`/api/demo/posts${method === "PUT" ? "/1" : ""}`, {
+        method,
+        body: JSON.stringify({ title, body }),
+      });
       setMessage(`${result.message} Demo post ID: ${result.post.id}.`);
     } catch (requestError) {
       setError(requestError.message);
